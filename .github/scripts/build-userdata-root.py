@@ -219,6 +219,8 @@ def load_configs(repo, unixnu, os_profile):
         name = matches[0]
     profile = tomllib.loads((unixnu / 'profiles' / 'os' / name / 'profile.toml').read_text())
     merged = {**profile, **board}
+    if 'windows' in profile.get('userdata', {}):
+        merged.setdefault('userdata', {}).setdefault('windows', profile['userdata']['windows'])
     merged['os_profile_name'] = name
     merged['unixnu_commit'] = pins['companion']['unixnu']['commit']
     return merged

@@ -495,7 +495,7 @@ def main():
                 log(f'window {name}: component {comp} missing, skipping')
                 continue
             raise SystemExit(f'window {name}: component {comp} missing from BuildManifest')
-        member = zf.info(member_name)
+        member = zf.getinfo(member_name)
         pin = cfg.get('root', {}).get(name.lower() + '_image_sha256')
         log(f'window {name}: {member_name} ({member.file_size / 2**30:.2f} GiB AEA/DMG)')
 

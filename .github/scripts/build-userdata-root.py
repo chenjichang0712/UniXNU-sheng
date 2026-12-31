@@ -26,6 +26,7 @@ import time
 import tomllib
 import urllib.request
 import zlib
+import zipfile
 from pathlib import Path
 
 MIB = 1 << 20
@@ -229,9 +230,9 @@ def load_configs(repo, unixnu, os_profile):
 def read_header_aea_key(zf, member):
     """Fetch the first 64 KiB of an AEA archive and resolve its symmetric key."""
     head_path = Path('aea-head.bin')
-    src = zf.open(member['name'])
+    src = zf.open(member.filename)
     with head_path.open('wb') as out:
-        out.write(src.read(min(AEA_HEAD_BYTES, member['uncomp_size'])))
+        out.write(src.read(min(AEA_HEAD_BYTES, member.file_size)))
     try:
         res = subprocess.run(['ipsw', 'fw', 'aea', '--key', str(head_path)],
                              capture_output=True, text=True)
@@ -247,14 +248,14 @@ def read_header_aea_key(zf, member):
 
 def decrypt_aea_to_disk(zf, member, path, key):
     import aea
-    src = zf.open(member['name'])
+    src = zf.open(member.filename)
     with path.open('wb') as out:
         def decode_once():
             src.seek(0)
             out.seek(0)
             out.truncate()
             aea.decode_stream(src, out, symmetric_key=key)
-        retry(decode_once, attempts=2, delay=2, label=f'decode {member["name"]}')
+        retry(decode_once, attempts=2, delay=2, label=f'decode {member.filename}')
         out.flush()
         os.fsync(out.fileno())
 
@@ -410,6 +411,42 @@ class ChunkUploader:
         return self.chunks
 
 
+def download_ipsw(url, dest):
+    """Download the full IPSW to disk with resume and retries.
+
+    The custom HTTP-Range zip reader proved unreliable against Apple's CDN
+    (corrupted deflate streams), and hosted runners have ample free disk, so
+    fetch the whole IPSW once and use the standard zipfile module instead.
+    """
+    def attempt():
+        start = dest.stat().st_size if dest.exists() else 0
+        headers = {'User-Agent': 'UniXNU userdata-root builder'}
+        if start:
+            headers['Range'] = f'bytes={start}-'
+        req = urllib.request.Request(url, headers=headers)
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            resumed = resp.status == 206
+            if start and not resumed:
+                dest.unlink(missing_ok=True)
+                start = 0
+            total = start + int(resp.headers.get('Content-Length') or 0)
+            mode = 'ab' if resumed else 'wb'
+            with open(dest, mode) as out:
+                done = start
+                while True:
+                    chunk = resp.read(16 * MIB)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    done += len(chunk)
+                    if total:
+                        log(f'ipsw download {done / 2**30:.2f}/{total / 2**30:.2f} GiB')
+        if total and done != total:
+            raise RuntimeError(f'ipsw download truncated: {done}/{total} bytes')
+        return done
+    return retry(attempt, attempts=3, delay=10, label='ipsw download')
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument('--repo', required=True, type=Path)
@@ -433,15 +470,17 @@ def main():
     log(f'IPSW: {ipsw_url}')
     log(f'userdata capacity {capacity} bytes ({capacity / 2**30:.2f} GiB); data_size_gib={args.data_size_gib}')
 
-    zf = RemoteZip(ipsw_url)
+    work = Path(args.work_dir).resolve()
+    work.mkdir(parents=True, exist_ok=True)
+    local_ipsw = work / 'restore.ipsw'
+    download_ipsw(ipsw_url, local_ipsw)
+    zf = zipfile.ZipFile(local_ipsw)
     manifest = plistlib.loads(zf.open('BuildManifest.plist').read())
     identity = next((item for item in manifest['BuildIdentities']
                      if item['Info'].get('RestoreBehavior') == 'Erase'), None)
     if identity is None:
         raise SystemExit('no Erase build identity in BuildManifest.plist')
 
-    work = Path(args.work_dir).resolve()
-    work.mkdir(parents=True, exist_ok=True)
     uploader = ChunkUploader(args.tag, os.environ.get('GITHUB_REPOSITORY', ''), work,
                              args.chunk_mib * MIB, dry_run=args.dry_run)
 
@@ -458,7 +497,7 @@ def main():
             raise SystemExit(f'window {name}: component {comp} missing from BuildManifest')
         member = zf.info(member_name)
         pin = cfg.get('root', {}).get(name.lower() + '_image_sha256')
-        log(f'window {name}: {member_name} ({member["uncomp_size"] / 2**30:.2f} GiB AEA/DMG)')
+        log(f'window {name}: {member_name} ({member.file_size / 2**30:.2f} GiB AEA/DMG)')
 
         plain = work / f'{name}.dmg'
         if member_name.endswith('.aea'):

@@ -329,13 +329,13 @@ class ChunkUploader:
             raise RuntimeError(f'chunk {index} already finalized')
         self.current = (index, self._chunk_path(index).open('wb'), hashlib.sha256(), 0)
 
-    def _finish_chunk(self, upload=True):
+    def _finish_chunk(self, upload=True, allow_partial=False):
         if self.current is None:
             return
         index, fh, digest, size = self.current
         fh.close()
         self.current = None
-        if size != self.chunk_size:
+        if not allow_partial and size != self.chunk_size:
             raise RuntimeError(f'chunk {index} is {size} bytes, expected {self.chunk_size}')
         path = self._chunk_path(index)
         rec = {'name': path.name, 'start': index * self.chunk_size,
@@ -392,7 +392,7 @@ class ChunkUploader:
         self.write(total, b'')
         # Finalize the trailing slice (chunk 0 is held back for the manifest).
         if self.current is not None and self.current[0] != 0:
-            self._finish_chunk(upload=True)
+            self._finish_chunk(upload=True, allow_partial=True)
         path0 = self._chunk_path(0)
         with path0.open('r+b') as fh:
             fh.seek(0)
